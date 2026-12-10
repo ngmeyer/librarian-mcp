@@ -146,6 +146,20 @@ pub struct ReportParams {
     pub output_path: Option<String>,
 }
 
+/// Up to 30 bytes of context either side of the match at `start..end`,
+/// widened to character boundaries so multi-byte text can't split a character.
+fn snippet_around(content: &str, start: usize, end: usize) -> String {
+    let mut from = start.saturating_sub(30);
+    while !content.is_char_boundary(from) {
+        from -= 1;
+    }
+    let mut to = (end + 30).min(content.len());
+    while !content.is_char_boundary(to) {
+        to += 1;
+    }
+    content[from..to].replace('\n', " ")
+}
+
 // A stem is orphan iff it has zero outgoing AND zero incoming edges in the
 // cached graph. Shared between `library_stats` and `library_graph_analysis`
 // so the two tools never disagree on what "orphan" means.
@@ -273,20 +287,7 @@ impl LibraryServer {
                                     continue;
                                 }
                                 if let Some(m) = re.find(content) {
-                                    let start = m.start().saturating_sub(30);
-                                    let end = (m.end() + 30).min(content.len());
-                                    // Clamp to char boundaries
-                                    let start = content[..start]
-                                        .char_indices()
-                                        .last()
-                                        .map(|(i, _)| i)
-                                        .unwrap_or(0);
-                                    let end = content[end..]
-                                        .char_indices()
-                                        .next()
-                                        .map(|(i, _)| i + end)
-                                        .unwrap_or(content.len());
-                                    let snippet = content[start..end].replace('\n', " ");
+                                    let snippet = snippet_around(content, m.start(), m.end());
                                     let rel = self.relative_path(path);
                                     suggestions.push((rel, format!("...{}...", snippet.trim())));
                                     if suggestions.len() >= 5 {
@@ -839,7 +840,7 @@ impl LibraryServer {
         )]))
     }
 
-    #[tool(description = "Import any document (PDF, DOCX, XLSX, image, audio, etc.) into the library as markdown. Uses MarkItDown to convert, then saves with frontmatter and auto-linked wikilinks.")]
+    #[tool(description = "Import any document (PDF, DOCX, XLSX, image, audio, etc.) into the library as markdown. Uses MarkItDown to convert, then saves with frontmatter and, unless auto-linking is disabled on the server, auto-linked wikilinks.")]
     async fn library_import(
         &self,
         params: Parameters<ImportParams>,
@@ -1468,6 +1469,22 @@ mod tests {
         );
     }
 
+    // The context window around a match used to be cut at a raw byte offset,
+    // which panicked when that offset fell inside a multi-byte character.
+    #[test]
+    fn snippet_does_not_split_multibyte_characters() {
+        let content = format!("{} Foo {}", "é".repeat(15), "日本語".repeat(10));
+        let start = content.find("Foo").unwrap();
+        let snippet = snippet_around(&content, start, start + 3);
+        assert!(snippet.contains("Foo"));
+
+        // Every possible match position in multi-byte text must be safe.
+        let text = "éあ𝄞x".repeat(20);
+        for (i, _) in text.char_indices() {
+            snippet_around(&text, i, (i + 1).min(text.len()));
+        }
+    }
+
     // Isolated folders never link across their boundary in either direction.
     #[test]
     fn auto_link_respects_folder_isolation() {
@@ -1501,6 +1518,18 @@ mod tests {
             link_stoplist: vec![],
             isolated_folders: vec![],
             auto_link,
+            cache: Arc::new(Mutex::new(VaultCache::default())),
+            tool_router: LibraryServer::new_tool_router(),
+        }
+    }
+
+    fn bare_server() -> LibraryServer {
+        LibraryServer {
+            library_paths: vec![],
+            default_ignores: vec![],
+            link_stoplist: vec![],
+            isolated_folders: vec![],
+            auto_link: true,
             cache: Arc::new(Mutex::new(VaultCache::default())),
             tool_router: LibraryServer::new_tool_router(),
         }
@@ -1560,4 +1589,42 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
+    fn quantflow_titles() -> Vec<(String, String, String)> {
+        vec![(
+            "QuantFlow".to_string(),
+            "QuantFlow".to_string(),
+            "Index/QuantFlow.md".to_string(),
+        )]
+    }
+
+    // A mention inside an existing markdown link, its target or an image must
+    // not be wrapped again.
+    #[test]
+    fn auto_link_skips_mentions_inside_markdown_links() {
+        let server = bare_server();
+        let titles = quantflow_titles();
+        for text in [
+            "[all about QuantFlow](https://example.com/x)",
+            "[notes](QuantFlow.md)",
+            "![QuantFlow diagram](img/QuantFlow.png)",
+            "[a [QuantFlow] c](x.md)",
+            "[x](Notes/Foo_(1).QuantFlow.md)",
+            "[t](u \"QuantFlow title\")",
+        ] {
+            let (out, added) = server.auto_link_content(text, "notes/a.md", &titles);
+            assert_eq!((out.as_str(), added.len()), (text, 0), "{}", text);
+        }
+    }
+
+    // The link pattern must not run across lines: a stray `[` earlier in the
+    // note can't hide a later plain mention.
+    #[test]
+    fn auto_link_is_not_suppressed_by_an_unclosed_bracket() {
+        let server = bare_server();
+        let text = "Draft [v2\n\nQuantFlow is covered here.\n\nSee [docs](docs.md)";
+        let (out, added) = server.auto_link_content(text, "notes/a.md", &quantflow_titles());
+        assert_eq!(added, vec!["QuantFlow"]);
+        assert!(out.contains("[[QuantFlow]] is covered here."), "{}", out);
+    }
+
 }
